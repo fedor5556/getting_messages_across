@@ -1,0 +1,25 @@
+# Secrets — NEVER commit
+.env
+
+# Telegram session files — a session IS a full account login
+*.session
+*.session-journal
+
+# Data (state DB + downloaded media survive updates; never in git)
+data/
+
+# Runtime — platform-specific
+venv/
+logs/
+__pycache__/
+*.pyc
+
+# Setup secrets
+setup/server_data/
+setup.7z
+
+# Downloaded media (belt and braces; they live in data/media anyway)
+*.ogg
+*.m4a
+*.mp4
+*.mp3
