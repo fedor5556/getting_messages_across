@@ -1,6 +1,9 @@
 # Secrets — NEVER commit
 .env
 
+# Working notes (devlog capture) — never committed
+devlog-buffer.md
+
 # Telegram session files — a session IS a full account login
 *.session
 *.session-journal

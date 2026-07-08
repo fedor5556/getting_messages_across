@@ -1,12 +1,17 @@
 # Transcriber_userbot
 
 Userbot (my real Telegram session, Telethon) that offers transcriptions of MY
-outgoing voice / video-note / video messages to chat partners. The partner sees
+outgoing voice / video-note / video messages to chat partners. Both sides see
 a "via @bot" prompt with Plain/Summary buttons (a companion bot renders the
-buttons — user accounts can't); on my side the prompt and the transcription are
-deleted-for-self, so my chat stays clean. Transcription: Groq whisper-large-v3,
-summary: llama-3.3-70b-versatile. Private chats only, allowlisted partners only
-(fail-closed), batches survive restarts in `data/state.db`.
+buttons — user accounts can't; keeping my copy visible is what makes
+replace/retract deletes work). A button tap edits the prompt message itself
+into the transcription. Voice/video-notes the partner actually PLAYS drop out
+of the batch (detected via UpdateReadMessagesContents — the "listened circle"
+update); when all are played the offer deletes itself for both sides.
+Transcription: Groq whisper-large-v3, summary: llama-3.3-70b-versatile.
+Private chats only, allowlisted partners only (fail-closed), batches survive
+restarts in `data/state.db` (message IDs only — audio downloads lazily at
+button-press time, so prompts are instant).
 
 ## Run
 - `COMPLETE_LAUNCH.bat` (server, hands off to the Admin_hub runner) or
@@ -24,8 +29,13 @@ account login; deliver only via the .env DM channel.
 The companion bot needs **inline mode enabled**: send `/setinline` to @BotFather.
 
 ## How a batch works
-Every outgoing voice in an allowed chat downloads to `data/media/` and joins the
-chat's open batch (text messages in between don't split it). The prompt is
-reposted with the running count; a button tap finalises the batch and
-transcribes all clips in order. Unanswered offers expire after
-`BATCH_EXPIRY_HOURS` (default 24h).
+Every outgoing voice in an allowed chat joins the chat's open batch (text
+messages in between don't split it). The prompt is reposted with the running
+count; a button tap finalises the batch, downloads the clips, and transcribes
+them in order into the prompt message. A clip the partner plays leaves the
+batch (prompt count shrinks; at zero the offer retracts for both). Unanswered
+offers expire after `BATCH_EXPIRY_HOURS` (default 24h).
+
+## Ops note
+Python 3.14 venv on Windows: each launch shows as TWO python PIDs (venv
+launcher + real interpreter child) — that's one instance, not two.

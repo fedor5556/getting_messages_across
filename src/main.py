@@ -19,6 +19,7 @@ from dotenv import load_dotenv
 from groq import Groq
 from telethon import Button, TelegramClient, events
 from telethon.sessions import StringSession
+from telethon.tl.types import UpdateReadMessagesContents
 
 load_dotenv()
 
@@ -48,7 +49,7 @@ except Exception as e:
     sys.exit(1)
 
 # --- Behavior constants ------------------------------------------------------
-BATCH_EXPIRY_HOURS = float(os.getenv("BATCH_EXPIRY_HOURS", "24"))
+BATCH_EXPIRY_HOURS = float(os.getenv("BATCH_EXPIRY_HOURS") or "24")
 SWEEP_INTERVAL_SECONDS = 30 * 60
 TG_LIMIT = 4096
 GROQ_FILE_LIMIT = 24 * 1024 * 1024  # Groq rejects uploads over ~25 MB
@@ -57,6 +58,9 @@ BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DATA_DIR = os.path.join(BASE_DIR, "data")
 MEDIA_DIR = os.path.join(DATA_DIR, "media")
 DB_PATH = os.path.join(DATA_DIR, "state.db")
+# Must exist before the clients are constructed below - the bot's .session
+# file lives in data/ and Telethon opens it at client creation time.
+os.makedirs(MEDIA_DIR, exist_ok=True)
 
 # --- Access control (fail-closed allowlist) ----------------------------------
 # ALLOWED_CHATS in .env: comma-separated @usernames and/or numeric Telegram user
@@ -92,7 +96,11 @@ BOT_USERNAME = None
 # media and sends/deletes messages as Fedor; the companion bot exists solely to
 # render inline buttons (user accounts cannot attach them) and receive taps.
 user = TelegramClient(StringSession(SESSION_STRING), API_ID, API_HASH)
-bot = TelegramClient(StringSession(), API_ID, API_HASH)
+# The bot session MUST be a file, not in-memory: an in-memory session re-does
+# a full bot login on every restart, and Telegram flood-limits
+# ImportBotAuthorization (real incident: 753s FloodWait after a day of
+# restart-heavy development). data/ is gitignored; login happens once.
+bot = TelegramClient(os.path.join(DATA_DIR, "bot"), API_ID, API_HASH)
 
 # Serialises batch state changes: handlers run as concurrent asyncio tasks, and
 # two back-to-back voice messages must not both create a "new" batch.
@@ -105,12 +113,16 @@ def log(msg):
 
 # --- Persistence --------------------------------------------------------------
 # Batches survive restarts in SQLite so the offer stays clickable for hours (or
-# across a bot restart): the audio is already downloaded to data/media, and the
-# button callback only needs the rows + files. All DB access happens on the
-# event-loop thread; only Groq calls go to worker threads.
+# across a bot restart). Only message IDs are stored - audio is downloaded
+# lazily at button-press time, which keeps the prompt instant and stores
+# nothing for offers nobody taps. All DB access happens on the event-loop
+# thread; only Groq calls go to worker threads.
 #
-# batch status lifecycle: open -> processing -> done | expired
-#                          ^________|  (on failure, so the button can be retried)
+# batch status lifecycle:
+#   open -> processing -> done
+#   open -> listened   (every clip was played by the partner -> offer retracted)
+#   open|processing -> expired
+#   processing -> open (on failure, so the button can be retried)
 
 db = None
 
@@ -129,7 +141,6 @@ def init_db():
     db.execute("""CREATE TABLE IF NOT EXISTS clips (
         batch_id TEXT NOT NULL,
         msg_id INTEGER NOT NULL,
-        file_path TEXT NOT NULL,
         PRIMARY KEY (batch_id, msg_id))""")
     db.commit()
 
@@ -138,28 +149,13 @@ def _now():
     return datetime.now().isoformat(timespec="seconds")
 
 
-def _delete_batch_files(batch_id):
-    for (path,) in db.execute("SELECT file_path FROM clips WHERE batch_id=?",
-                              (batch_id,)):
-        try:
-            if os.path.exists(path):
-                os.remove(path)
-        except OSError as e:
-            print(f"Failed to delete media file {path}: {e}")
-
-
 # --- Prompt content ------------------------------------------------------------
 
 
 def _prompt_text(n):
     if n <= 1:
-        return ("🎤 This voice message can be transcribed to text.\n"
-                "Tap an option below and the transcription will appear "
-                "right here in the chat.")
-    return (f"🎤 These {n} voice messages can be transcribed to text "
-            "(all together, in order).\n"
-            "Tap an option below and the transcription will appear "
-            "right here in the chat.")
+        return "🎤 Transcribe?"
+    return f"🎤 Transcribe {n} messages?"
 
 
 def _prompt_buttons(batch_id):
@@ -234,9 +230,12 @@ def summarize_text(transcript):
 # A user account cannot attach inline buttons, so the prompt is sent THROUGH the
 # companion bot's inline mode (like typing @bot in a chat): the message appears
 # in the chat from Fedor, labeled "via @bot", and carries the buttons. The
-# partner can tap them without ever starting the bot. Immediately after sending,
-# the userbot deletes the prompt for itself only (revoke=False) - the partner
-# still sees it, Fedor's side stays clean.
+# partner can tap them without ever starting the bot.
+#
+# The prompt stays visible on Fedor's side too: deleting it for-self (tried
+# first) breaks reposting - a delete-for-everyone of a message you no longer
+# have silently does nothing, so old prompts piled up on the partner's side.
+# Owning our copy is what makes every replace/retract below actually work.
 
 
 async def _send_prompt(chat_id, batch_id):
@@ -249,12 +248,22 @@ async def _send_prompt(chat_id, batch_id):
     if sent is None:
         log(f"Prompt click returned no message for batch {batch_id}")
         return None
-    try:
-        await user.delete_messages(chat_id, sent.id, revoke=False)
-    except Exception as e:
-        # Not fatal: the prompt just stays visible on Fedor's side too.
-        print(f"Could not delete prompt {sent.id} for self: {e}")
     return sent.id
+
+
+async def _replace_prompt(chat_id, batch_id, old_prompt_id):
+    """Delete the old prompt (for both sides) and post a fresh one at the
+    bottom of the chat with the current clip count. Caller holds batch_lock."""
+    if old_prompt_id:
+        try:
+            await user.delete_messages(chat_id, old_prompt_id)
+        except Exception as e:
+            print(f"Couldn't delete old prompt {old_prompt_id}: {e}")
+    prompt_id = await _send_prompt(chat_id, batch_id)
+    db.execute("UPDATE batches SET prompt_msg_id=?, updated_at=? WHERE id=?",
+               (prompt_id, _now(), batch_id))
+    db.commit()
+    return prompt_id
 
 
 @user.on(events.NewMessage(outgoing=True))
@@ -273,16 +282,6 @@ async def on_outgoing_media(event):
         return
 
     kind = "voice" if msg.voice else ("video_note" if msg.video_note else "video")
-    ext = ".ogg" if msg.voice else ".mp4"
-    target = os.path.join(MEDIA_DIR, f"{chat_id}_{msg.id}{ext}")
-    try:
-        path = await msg.download_media(file=target)
-    except Exception as e:
-        print(f"Failed to download outgoing {kind} {msg.id}: {e}")
-        return
-    if not path:
-        return
-
     async with batch_lock:
         row = db.execute(
             "SELECT id, prompt_msg_id FROM batches "
@@ -295,29 +294,58 @@ async def on_outgoing_media(event):
                 "INSERT INTO batches (id, chat_id, status, created_at, updated_at) "
                 "VALUES (?, ?, 'open', ?, ?)",
                 (batch_id, chat_id, _now(), _now()))
-        db.execute(
-            "INSERT OR IGNORE INTO clips (batch_id, msg_id, file_path) "
-            "VALUES (?, ?, ?)", (batch_id, msg.id, path))
-        db.execute("UPDATE batches SET updated_at=? WHERE id=?",
-                   (_now(), batch_id))
-        db.commit()
+        db.execute("INSERT OR IGNORE INTO clips (batch_id, msg_id) VALUES (?, ?)",
+                   (batch_id, msg.id))
         count = db.execute("SELECT COUNT(*) FROM clips WHERE batch_id=?",
                            (batch_id,)).fetchone()[0]
-
-        # Repost the prompt under the newest message so the buttons always sit
-        # at the bottom of the conversation with an up-to-date count.
-        if old_prompt_id:
-            try:
-                await user.delete_messages(chat_id, old_prompt_id)
-            except Exception as e:
-                print(f"Couldn't delete old prompt {old_prompt_id}: {e}")
-        prompt_id = await _send_prompt(chat_id, batch_id)
-        db.execute("UPDATE batches SET prompt_msg_id=? WHERE id=?",
-                   (prompt_id, batch_id))
-        db.commit()
+        prompt_id = await _replace_prompt(chat_id, batch_id, old_prompt_id)
 
     log(f"Outgoing {kind} in chat {chat_id} -> batch {batch_id[:8]} "
         f"(now {count} clip(s)), prompt {'sent' if prompt_id else 'FAILED'}")
+
+
+# --- Listened detection -----------------------------------------------------------
+# When the partner plays a voice/video-note, Telegram sends the sender an
+# UpdateReadMessagesContents naming the played message IDs (that's what fills
+# in the little circle next to the message). A played message no longer needs
+# a transcription: drop it from its batch, repost the prompt with the reduced
+# count, and when nothing is left retract the offer for both sides.
+# (Message IDs are one global sequence for a user account, so incoming voices
+# Fedor plays simply never match any stored clip ID.)
+
+
+@user.on(events.Raw(types=UpdateReadMessagesContents))
+async def on_media_listened(update):
+    ids = list(update.messages or [])
+    if not ids:
+        return
+    marks = ",".join("?" * len(ids))
+    async with batch_lock:
+        hits = db.execute(
+            f"SELECT DISTINCT b.id, b.chat_id, b.prompt_msg_id "
+            f"FROM batches b JOIN clips c ON c.batch_id = b.id "
+            f"WHERE b.status='open' AND c.msg_id IN ({marks})", ids).fetchall()
+        for batch_id, chat_id, prompt_msg_id in hits:
+            db.execute(
+                f"DELETE FROM clips WHERE batch_id=? AND msg_id IN ({marks})",
+                [batch_id] + ids)
+            remaining = db.execute(
+                "SELECT COUNT(*) FROM clips WHERE batch_id=?",
+                (batch_id,)).fetchone()[0]
+            if remaining == 0:
+                db.execute("UPDATE batches SET status='listened', updated_at=? "
+                           "WHERE id=?", (_now(), batch_id))
+                db.commit()
+                if prompt_msg_id:
+                    try:
+                        await user.delete_messages(chat_id, prompt_msg_id)
+                    except Exception as e:
+                        print(f"Couldn't retract prompt {prompt_msg_id}: {e}")
+                log(f"Batch {batch_id[:8]} fully listened - offer retracted")
+            else:
+                await _replace_prompt(chat_id, batch_id, prompt_msg_id)
+                log(f"Batch {batch_id[:8]}: clip(s) listened, "
+                    f"{remaining} remaining")
 
 
 # --- Companion bot: inline results + button callbacks ---------------------------
@@ -367,67 +395,91 @@ async def on_button(event):
             # Also fires on a double-tap while the first tap is mid-processing.
             await event.answer("Already processed (or expired).")
             return
-        # Only the chat partner (or Fedor from another device, before the
-        # self-delete lands) may spend Groq quota on this batch.
+        # Only the chat partner (or Fedor himself) may spend Groq quota.
         if event.sender_id not in (chat_id, MY_ID):
             await event.answer("This button isn't for you.")
             return
         db.execute("UPDATE batches SET status='processing', updated_at=? "
                    "WHERE id=?", (_now(), batch_id))
         db.commit()
-        clips = db.execute(
-            "SELECT msg_id, file_path FROM clips WHERE batch_id=? "
-            "ORDER BY msg_id", (batch_id,)).fetchall()
+        clip_ids = [r[0] for r in db.execute(
+            "SELECT msg_id FROM clips WHERE batch_id=? ORDER BY msg_id",
+            (batch_id,))]
 
-    n = len(clips)
+    n = len(clip_ids)
     await event.answer("Transcribing... ⏳")
     try:
-        await event.edit(f"Processing {n} message{'s' if n != 1 else ''}... ⏳")
+        await event.edit(f"Transcribing {n} message{'s' if n != 1 else ''}... ⏳")
     except Exception:
         pass
     log(f"Processing batch {batch_id[:8]} of {n} as '{action}' "
         f"(chat {chat_id}, pressed by {event.sender_id})")
 
+    temp_files = []
     try:
+        # Audio is fetched only now (lazy): the original messages are still in
+        # the chat, and this keeps the prompt path instant.
+        msgs = await user.get_messages(chat_id, ids=clip_ids)
+        msgs = [m for m in msgs
+                if m is not None and (m.voice or m.video_note or m.video)]
+        if not msgs:
+            raise RuntimeError("original messages are no longer available")
+
         transcripts = []
-        for idx, (msg_id, path) in enumerate(clips, 1):
+        for idx, m in enumerate(msgs, 1):
+            ext = ".ogg" if m.voice else ".mp4"
+            target = os.path.join(MEDIA_DIR, f"clip_{chat_id}_{m.id}{ext}")
+            path = await m.download_media(file=target)
+            if not path:
+                raise RuntimeError(f"download failed for message {m.id}")
+            temp_files.append(path)
             transcript = await asyncio.to_thread(transcribe_audio, path)
             if not transcript:
-                raise RuntimeError(f"transcription failed on clip {idx}/{n}")
+                raise RuntimeError(
+                    f"transcription failed on clip {idx}/{len(msgs)}")
             transcripts.append(transcript)
-            log(f"Transcribed {idx}/{n} OK ({len(transcript)} chars)")
-        combined = "\n\n".join(transcripts)
+            log(f"Transcribed {idx}/{len(msgs)} OK ({len(transcript)} chars)")
+
+        if len(transcripts) == 1:
+            combined = transcripts[0]
+        else:
+            # Timestamp each block (message send time, local clock) so the
+            # reader can match transcripts to messages even when some clips
+            # were played and dropped out of the batch.
+            combined = "\n\n".join(
+                f"Message {i} ({m.date.astimezone():%H:%M}):\n{t}"
+                for i, (m, t) in enumerate(zip(msgs, transcripts), 1))
 
         if action == "summary":
             summary = await asyncio.to_thread(summarize_text, combined)
             if summary:
                 text = (f"🧠 Summary:\n{summary}\n\n"
-                        f"📝 Original transcription:\n{combined}")
+                        f"📝 Transcription:\n{combined}")
             else:
                 log("Summarization FAILED - sending transcription only")
-                text = (f"📝 Transcription (summary failed):\n\n{combined}")
+                text = f"📝 Transcription (summary failed):\n\n{combined}"
         else:
             text = f"📝 Transcription:\n\n{combined}"
 
-        # Deliver as Fedor, then hide each chunk from his own side. parse_mode
-        # None: transcripts routinely contain _ and * that would break Markdown.
-        for chunk in _split_chunks(text):
-            sent = await user.send_message(chat_id, chunk, parse_mode=None)
-            try:
-                await user.delete_messages(chat_id, sent.id, revoke=False)
-            except Exception as e:
-                print(f"Could not hide transcription chunk for self: {e}")
+        # The transcription REPLACES the prompt message (edit-in-place, buttons
+        # gone). Overflow beyond Telegram's 4096-char edit limit continues as
+        # ordinary messages from Fedor, visible to both sides.
+        chunks = _split_chunks(text)
+        edited = False
+        try:
+            await event.edit(chunks[0], parse_mode=None)
+            edited = True
+        except Exception as e:
+            print(f"Could not edit prompt into transcription: {e}")
+        for chunk in chunks[1:] if edited else chunks:
+            await user.send_message(chat_id, chunk, parse_mode=None)
 
         async with batch_lock:
             db.execute("UPDATE batches SET status='done', updated_at=? "
                        "WHERE id=?", (_now(), batch_id))
             db.commit()
-            _delete_batch_files(batch_id)
-        try:
-            await event.edit("✅ Transcription posted below.")
-        except Exception:
-            pass
-        log(f"Batch {batch_id[:8]} done ({n} clip(s), {len(combined)} chars)")
+        log(f"Batch {batch_id[:8]} done ({len(transcripts)} clip(s), "
+            f"{len(combined)} chars)")
 
     except Exception as e:
         print(f"Error processing batch {batch_id[:8]}: {e}")
@@ -438,12 +490,18 @@ async def on_button(event):
                        "WHERE id=?", (_now(), batch_id))
             db.commit()
         try:
-            await event.edit(
-                "❌ Transcription failed - you can try again.\n\n"
-                + _prompt_text(n),
-                buttons=_prompt_buttons(batch_id))
+            await event.edit("❌ Transcription failed - you can try again.\n"
+                             + _prompt_text(n),
+                             buttons=_prompt_buttons(batch_id))
         except Exception:
             pass
+    finally:
+        for path in temp_files:
+            try:
+                if os.path.exists(path):
+                    os.remove(path)
+            except OSError as e:
+                print(f"Failed to delete temp file {path}: {e}")
 
 
 # --- Expiry sweeper --------------------------------------------------------------
@@ -463,11 +521,10 @@ async def sweep_expired():
                 for batch_id, chat_id, prompt_msg_id in stale:
                     db.execute("UPDATE batches SET status='expired', "
                                "updated_at=? WHERE id=?", (_now(), batch_id))
-                    _delete_batch_files(batch_id)
                 db.commit()
             for batch_id, chat_id, prompt_msg_id in stale:
-                # Best-effort: remove the now-dead prompt from the partner's
-                # side too. If it fails the button just answers "expired".
+                # Remove the dead prompt from both sides; if it fails the
+                # button just answers "expired".
                 if prompt_msg_id:
                     try:
                         await user.delete_messages(chat_id, prompt_msg_id)
