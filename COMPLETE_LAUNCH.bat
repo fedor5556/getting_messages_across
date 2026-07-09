@@ -7,6 +7,11 @@ if not exist venv\Scripts\python.exe (
     python -m venv venv || py -m venv venv
 )
 
+:: Install deps BEFORE any launch path. On a first deploy the Hub's own pip
+:: step sees no venv yet ([No venv found]), and the runner starts main.py
+:: directly - without this line a fresh clone crash-loops on missing modules.
+"%PYTHON_CMD%" -m pip install -r requirements.txt || (echo [FATAL] pip failed & exit /b 1)
+
 if not exist logs mkdir logs
 if exist logs\runner.stop del logs\runner.stop
 
