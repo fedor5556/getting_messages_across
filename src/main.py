@@ -152,6 +152,15 @@ def _now():
 # --- Prompt content ------------------------------------------------------------
 
 
+def _is_transcribable(msg):
+    """Voice, round video-note, or a real video file. GIFs, animated stickers
+    and video stickers are also 'video' documents in Telegram, but have no
+    audio track - Groq 400s on them (real incident: a GIF poisoned a batch)."""
+    if msg.voice or msg.video_note:
+        return True
+    return bool(msg.video) and not msg.gif and not msg.sticker
+
+
 def _prompt_text(n):
     if n <= 1:
         return "🎤 Transcribe?"
@@ -271,7 +280,7 @@ async def on_outgoing_media(event):
     msg = event.message
     if not event.is_private:
         return
-    if not (msg.voice or msg.video_note or msg.video):
+    if not _is_transcribable(msg):
         return
     chat_id = event.chat_id
     if chat_id not in ALLOWED_CHAT_IDS:
@@ -420,8 +429,9 @@ async def on_button(event):
         # Audio is fetched only now (lazy): the original messages are still in
         # the chat, and this keeps the prompt path instant.
         msgs = await user.get_messages(chat_id, ids=clip_ids)
-        msgs = [m for m in msgs
-                if m is not None and (m.voice or m.video_note or m.video)]
+        # Same predicate as intake: heals batches that already contain a
+        # non-transcribable clip from before this filter existed.
+        msgs = [m for m in msgs if m is not None and _is_transcribable(m)]
         if not msgs:
             raise RuntimeError("original messages are no longer available")
 
