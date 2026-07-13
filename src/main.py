@@ -153,12 +153,12 @@ def _now():
 
 
 def _is_transcribable(msg):
-    """Voice, round video-note, or a real video file. GIFs, animated stickers
-    and video stickers are also 'video' documents in Telegram, but have no
-    audio track - Groq 400s on them (real incident: a GIF poisoned a batch)."""
-    if msg.voice or msg.video_note:
-        return True
-    return bool(msg.video) and not msg.gif and not msg.sticker
+    """ONLY voice messages and round video-notes. Anything reached through
+    msg.video is deliberately out: GIFs/video-stickers have no audio track
+    (Groq 400 poisoned a batch), link previews expose the linked page's video
+    (a pasted YouTube URL offered to 'transcribe' it), and Fedor doesn't want
+    regular video files transcribed either."""
+    return bool(msg.voice or msg.video_note)
 
 
 def _prompt_text(n):
@@ -290,7 +290,7 @@ async def on_outgoing_media(event):
             f"{msg.file.size} bytes exceeds the Groq upload limit")
         return
 
-    kind = "voice" if msg.voice else ("video_note" if msg.video_note else "video")
+    kind = "voice" if msg.voice else "video_note"
     async with batch_lock:
         row = db.execute(
             "SELECT id, prompt_msg_id FROM batches "
