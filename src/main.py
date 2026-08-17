@@ -75,13 +75,23 @@ SUMMARY_MODEL = "openai/gpt-oss-120b"
 # summarising needs deliberation, and higher settings spent the budget thinking
 # and then misread "семнадцать ноль ноль" as a different time.
 GROQ_REASONING_EFFORT = "low"
-# Groq checks its per-minute token budget against the max_completion_tokens we
-# ASK for, not what the model returns, and it checks BEFORE inference: an
-# oversized reservation is refused with 413 regardless of how short the input is.
-# The replacement models are capped at 8000 TPM where llama-3.3-70b's ceiling was
-# higher, which is why the polish pass now sizes its reservation per transcript
-# (_polish_budget). The old flat 8192 reserved ~8900 tokens and so failed every
-# single call - even a 16-character "ага понял хорошо".
+# The replacement models are capped at 8000 tokens/minute. Groq will sometimes
+# refuse a request whose prompt + max_completion_tokens exceeds that cap with 413
+# rate_limit_exceeded, BEFORE running any inference: the refusal quotes a
+# "Requested" figure equal to the prompt plus the whole RESERVATION, not the
+# tokens the model would actually have produced.
+#
+# It is intermittent rather than a clean rule, and it was worth measuring instead
+# of assuming: the identical transcript reserving 8192 (costed at 8929 against the
+# 8000 cap) was refused 12/12 in one window and then accepted 3/5 a few minutes
+# later, while the budget itself is only ever debited by ACTUAL usage (~1.1k for
+# that call, not 8929). So a reservation sitting near the cap does not fail
+# cleanly - it makes the polish pass fail at RANDOM, which for a best-effort
+# feature means silently shipping raw text some of the time.
+#
+# Hence _polish_budget: size the reservation per transcript and stay well below
+# the cap. Measured on the same transcript: 5/5 accepted reserving 1028, against
+# 3/5 for the old flat 8192.
 GROQ_TPM = 8000
 
 # Whisper auto-detects the language per clip. Set TRANSCRIBE_LANGUAGE to an
@@ -324,8 +334,9 @@ POLISH_TEMPERATURES = (0.0, 0.4, 0.7)
 # and English ~5.5, and a faithful polish spends ~1.3 completion tokens per input
 # token (the rewrite itself plus "low" reasoning). Under-reserving is SAFE - the
 # reply comes back finish_reason="length" and is rejected like any other bad
-# result - while over-reserving is fatal, so the input estimate is deliberately
-# pessimistic and the whole request is capped below GROQ_TPM.
+# result - while over-reserving courts the intermittent 413 described at GROQ_TPM,
+# so the input estimate is deliberately pessimistic and the whole request is
+# capped below the per-minute cap.
 POLISH_PROMPT_TOKENS = 500      # measured 465, rounded up
 POLISH_CHARS_PER_TOKEN = 3.0    # pessimistic on purpose; real is 4.0-5.5
 POLISH_REQUEST_CEILING = 7200   # leaves ~800 TPM of slack for a retry
