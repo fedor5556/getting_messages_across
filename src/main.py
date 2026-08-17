@@ -10,8 +10,10 @@ log_tee.setup("main")
 
 import asyncio
 import logging
+import math
 import re
 import sqlite3
+import time
 import traceback
 import uuid
 from datetime import datetime, timedelta
@@ -55,6 +57,33 @@ SWEEP_INTERVAL_SECONDS = 30 * 60
 TG_LIMIT = 4096
 GROQ_FILE_LIMIT = 24 * 1024 * 1024  # Groq rejects uploads over ~25 MB
 
+# --- Groq models --------------------------------------------------------------
+# Groq retires models on a few weeks' notice and a retired id then returns a hard
+# 404, which both LLM paths here swallow into their fallbacks - so a retirement
+# looks like "the feature quietly stopped working", never like a crash. Keep the
+# history, and keep the model id in the failure logs below.
+#   2026-08-16  llama-3.3-70b-versatile  ->  openai/gpt-oss-120b  (polish+summary)
+# gpt-oss-120b beat the other candidate, qwen/qwen3.6-27b: qwen writes its chain
+# of thought into message.content as a <think> block (measured on a Russian clip:
+# 5.6k chars of English self-talk, 5.13x the input, truncated mid-thought), while
+# gpt-oss keeps it in a separate .reasoning field this code never reads.
+TRANSCRIBE_MODEL = "whisper-large-v3"
+POLISH_MODEL = "openai/gpt-oss-120b"
+SUMMARY_MODEL = "openai/gpt-oss-120b"
+# gpt-oss thinks before answering and those tokens come out of the same
+# max_completion_tokens budget. "low" is deliberate: neither re-punctuating nor
+# summarising needs deliberation, and higher settings spent the budget thinking
+# and then misread "семнадцать ноль ноль" as a different time.
+GROQ_REASONING_EFFORT = "low"
+# Groq checks its per-minute token budget against the max_completion_tokens we
+# ASK for, not what the model returns, and it checks BEFORE inference: an
+# oversized reservation is refused with 413 regardless of how short the input is.
+# The replacement models are capped at 8000 TPM where llama-3.3-70b's ceiling was
+# higher, which is why the polish pass now sizes its reservation per transcript
+# (_polish_budget). The old flat 8192 reserved ~8900 tokens and so failed every
+# single call - even a 16-character "ага понял хорошо".
+GROQ_TPM = 8000
+
 # Whisper auto-detects the language per clip. Set TRANSCRIBE_LANGUAGE to an
 # ISO-639-1 code ("ru", "en") only if every voice message really is that
 # language - Groq documents it as improving accuracy and latency, but a wrong
@@ -67,7 +96,11 @@ TRANSCRIBE_LANGUAGE = (os.getenv("TRANSCRIBE_LANGUAGE") or "").strip() or None
 # ship the raw whisper output instead (kill switch - no redeploy needed).
 POLISH_TRANSCRIPTS = (os.getenv("POLISH_TRANSCRIPTS") or "1").strip().lower() \
     not in ("0", "false", "no", "off")
-POLISH_MODEL = "llama-3.3-70b-versatile"
+# Bound the per-batch fan-out. GROQ_TPM is a per-MINUTE budget, so five
+# simultaneous reservations for a five-clip batch overshoot it together and most
+# come back 413. Two at a time keeps each request inside the budget and makes the
+# early clips succeed deterministically instead of the whole batch failing.
+POLISH_CONCURRENCY = 2
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DATA_DIR = os.path.join(BASE_DIR, "data")
@@ -120,6 +153,8 @@ bot = TelegramClient(os.path.join(DATA_DIR, "bot"), API_ID, API_HASH)
 # Serialises batch state changes: handlers run as concurrent asyncio tasks, and
 # two back-to-back voice messages must not both create a "new" batch.
 batch_lock = asyncio.Lock()
+# Caps how many polish calls are in flight at once (see POLISH_CONCURRENCY).
+polish_semaphore = asyncio.Semaphore(POLISH_CONCURRENCY)
 
 
 def log(msg):
@@ -214,7 +249,7 @@ def transcribe_audio(file_path):
         with open(file_path, "rb") as f:
             kwargs = dict(
                 file=(file_path, f.read()),
-                model="whisper-large-v3",
+                model=TRANSCRIBE_MODEL,
                 temperature=0,
                 response_format="verbose_json",
             )
@@ -223,7 +258,7 @@ def transcribe_audio(file_path):
             transcription = groq_client.audio.transcriptions.create(**kwargs)
         return transcription.text
     except Exception as e:
-        print(f"Transcription error: {e}")
+        print(f"Transcription error (model={TRANSCRIBE_MODEL}): {e}")
         return None
 
 
@@ -284,6 +319,25 @@ POLISH_RATIO_MIN_CHARS = 200
 # resample so a rejected result can actually come out different.
 POLISH_TEMPERATURES = (0.0, 0.4, 0.7)
 
+# Sizing the token reservation (see GROQ_TPM). Measured against this prompt on
+# gpt-oss-120b: the system prompt is 465 tokens, Russian runs ~4.0 chars/token
+# and English ~5.5, and a faithful polish spends ~1.3 completion tokens per input
+# token (the rewrite itself plus "low" reasoning). Under-reserving is SAFE - the
+# reply comes back finish_reason="length" and is rejected like any other bad
+# result - while over-reserving is fatal, so the input estimate is deliberately
+# pessimistic and the whole request is capped below GROQ_TPM.
+POLISH_PROMPT_TOKENS = 500      # measured 465, rounded up
+POLISH_CHARS_PER_TOKEN = 3.0    # pessimistic on purpose; real is 4.0-5.5
+POLISH_REQUEST_CEILING = 7200   # leaves ~800 TPM of slack for a retry
+# Completion tokens a faithful polish costs per input token: ~1.3 measured, so
+# 1.5 with slack. Used to decide whether a transcript is worth attempting at all
+# - reserving merely *more than nothing* would send calls that are certain to run
+# out of tokens mid-rewrite and be thrown away.
+POLISH_COMPLETION_RATIO = 1.5
+# A 413/429 is about traffic, not about this transcript, so the usual instant
+# resample is pointless - wait for the per-minute bucket to refill a little.
+POLISH_RATE_LIMIT_SLEEP = 5.0
+
 _LATIN_RE = re.compile(r"[A-Za-zÀ-ɏ]")
 _CYRILLIC_RE = re.compile(r"[Ѐ-ӿ]")
 
@@ -302,9 +356,11 @@ def _polish_rejection(raw, polished):
     if not polished or not polished.strip():
         return "empty result"
     # An alphabet the speaker never used means the model either translated the
-    # whole message or leaked a stray foreign word (llama-3.3-70b keeps
-    # rendering Russian "теперь" as the Czech "nyní" - hit on 6 of 10 first
-    # attempts against one 1.5k-char transcript).
+    # whole message or leaked a stray foreign word. Written for llama-3.3-70b,
+    # which rendered Russian "теперь" as the Czech "nyní" on 6 of 10 first
+    # attempts against one 1.5k-char transcript; it kept earning its place across
+    # the 2026-08 model swap, catching qwen/qwen3.6-27b dumping an English
+    # <think> monologue into the reply. gpt-oss-120b has not tripped it yet.
     alien = _scripts_used(polished) - _scripts_used(raw)
     if alien:
         return f"introduced {'/'.join(sorted(alien))} script absent from the source"
@@ -317,10 +373,38 @@ def _polish_rejection(raw, polished):
     return None
 
 
+def _polish_budget(raw):
+    """max_completion_tokens to reserve for polishing `raw`, or None when the
+    transcript is too long to fit a full-length rewrite inside the per-minute
+    budget at all (see GROQ_TPM) - in which case the call is skipped rather than
+    sent to be refused or, worse, truncated and thrown away. The cutoff is at
+    ~7.8k characters, which is a voice message of roughly ten minutes."""
+    est_in = math.ceil(len(raw) / POLISH_CHARS_PER_TOKEN)
+    room = POLISH_REQUEST_CEILING - POLISH_PROMPT_TOKENS - est_in
+    if room < est_in * POLISH_COMPLETION_RATIO + 200:
+        return None
+    return max(400, min(est_in * 2 + 300, int(room)))
+
+
+def _is_rate_limited(exc):
+    """True for Groq's token-budget refusals. It reports them as 413 (reservation
+    bigger than the per-minute budget) as well as the usual 429, so match on the
+    error code rather than on the exception class."""
+    if getattr(exc, "status_code", None) in (413, 429):
+        return True
+    return "rate_limit_exceeded" in str(exc)
+
+
 def polish_transcript(raw):
     """Re-punctuate one transcript. ALWAYS returns readable text: on any error,
     rejection, or a disabled kill switch it returns `raw` unchanged."""
     if not POLISH_TRANSCRIPTS or not raw or not raw.strip():
+        return raw
+    budget = _polish_budget(raw)
+    if budget is None:
+        print(f"Polish skipped: {len(raw)} chars needs more than the "
+              f"{GROQ_TPM} tokens/min budget allows - shipping the raw "
+              f"transcript")
         return raw
     # The observed defects (a dropped clause, a leaked foreign word) are
     # sampling accidents, so a retry rescues most of them before we give up and
@@ -336,7 +420,8 @@ def polish_transcript(raw):
                     {"role": "user", "content": raw},
                 ],
                 temperature=temperature,
-                max_completion_tokens=8192,
+                max_completion_tokens=budget,
+                reasoning_effort=GROQ_REASONING_EFFORT,
                 stream=False,
             )
             choice = completion.choices[0]
@@ -351,15 +436,26 @@ def polish_transcript(raw):
                 continue
             return polished
         except Exception as e:
-            print(f"Polish attempt {attempt} error: {e}")
+            print(f"Polish attempt {attempt} error "
+                  f"(model={POLISH_MODEL}, reserved={budget}): {e}")
+            if _is_rate_limited(e) and attempt < len(POLISH_TEMPERATURES):
+                time.sleep(POLISH_RATE_LIMIT_SLEEP)
     print("Polish gave up - shipping the raw transcript")
     return raw
+
+
+async def polish_transcript_async(raw):
+    """Semaphore-bounded polish for the batch fan-out (see POLISH_CONCURRENCY).
+    The Groq SDK is synchronous, so the call itself goes to a worker thread and
+    the event loop - and both Telegram connections - stay responsive."""
+    async with polish_semaphore:
+        return await asyncio.to_thread(polish_transcript, raw)
 
 
 def summarize_text(transcript):
     try:
         completion = groq_client.chat.completions.create(
-            model="llama-3.3-70b-versatile",
+            model=SUMMARY_MODEL,
             messages=[
                 {
                     "role": "system",
@@ -372,13 +468,14 @@ def summarize_text(transcript):
             ],
             temperature=1,
             max_completion_tokens=1024,
+            reasoning_effort=GROQ_REASONING_EFFORT,
             top_p=1,
             stream=False,
             stop=None,
         )
         return completion.choices[0].message.content
     except Exception as e:
-        print(f"Summarization error: {e}")
+        print(f"Summarization error (model={SUMMARY_MODEL}): {e}")
         return None
 
 
@@ -600,10 +697,12 @@ async def on_button(event):
         # Polish per clip rather than on the joined text: each clip is one
         # self-contained little speech, and keeping the calls separate stops the
         # model from blending two messages together. Concurrently, because each
-        # call is ~1s and a batch of five shouldn't cost five seconds.
+        # call is ~1s and a batch of five shouldn't cost five seconds - but only
+        # POLISH_CONCURRENCY at a time, or the batch outruns Groq's per-minute
+        # token budget and the clips fall back to raw together.
         if POLISH_TRANSCRIPTS:
             polished = await asyncio.gather(
-                *(asyncio.to_thread(polish_transcript, t) for t in transcripts))
+                *(polish_transcript_async(t) for t in transcripts))
             changed = sum(1 for a, b in zip(transcripts, polished) if a != b)
             log(f"Polished {changed}/{len(transcripts)} clip(s) "
                 f"({len(transcripts) - changed} kept raw)")
